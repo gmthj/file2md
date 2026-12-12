@@ -66,7 +66,7 @@ def main():
             with open(args.output, "w", encoding="utf-8") as f:
                 f.write(md)
         else:
-            out_path = os.path.splitext(filepath)[0] + ".md"
+            out_path = filepath + ".md"
             with open(out_path, "w", encoding="utf-8") as f:
                 f.write(md)
             print(f"Converted: {filepath} -> {out_path}")

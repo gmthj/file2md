@@ -1,3 +1,4 @@
+import io
 import warnings
 import zipfile
 from xml.etree import ElementTree as ET
@@ -5,6 +6,8 @@ from xml.etree import ElementTree as ET
 import openpyxl
 from oletools.olevba import VBA_Parser, filter_vba
 from openpyxl.worksheet.worksheet import Worksheet
+from PIL import Image
+import pytesseract
 
 
 def _get_used_bounds(ws):
@@ -143,11 +146,20 @@ def _extract_images(filepath: str) -> list:
             for name in zf.namelist():
                 if name.startswith("xl/media/"):
                     data = zf.read(name)
-                    images.append({
+                    img_info = {
                         "path": name,
                         "size_bytes": len(data),
                         "extension": name.rsplit(".", 1)[-1] if "." in name else "unknown",
-                    })
+                    }
+                    try:
+                        img = Image.open(io.BytesIO(data))
+                        ocr_text = pytesseract.image_to_string(img).strip()
+                        img.close()
+                        if ocr_text:
+                            img_info["ocr_text"] = ocr_text
+                    except Exception:
+                        pass
+                    images.append(img_info)
     except (zipfile.BadZipFile, KeyError):
         pass
     return images
@@ -247,6 +259,8 @@ def convert_xlsx(filepath: str) -> str:
         parts.append("\n## Embedded Images\n")
         for img in all_images:
             parts.append(f"- `{img['path']}` ({img['size_bytes']:,} bytes, {img['extension']})")
+            if img.get("ocr_text"):
+                parts.append(f"  - **OCR Text:**\n\n{img['ocr_text']}\n")
 
     vba_section = _extract_vba(filepath)
     if vba_section:

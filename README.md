@@ -7,9 +7,9 @@ Convert files to lightweight Markdown for efficient LLM token usage.
 | Format | Extension | Notes |
 |---|---|---|
 | PDF | `.pdf` | Page-by-page text extraction |
-| Word | `.docx` | Headings, paragraphs, lists, tables |
+| Word | `.docx` | Headings, paragraphs, lists, tables, images (OCR) in original order |
 | PowerPoint | `.pptx` | Slides as sections, bullets as lists |
-| Excel | `.xlsx`, `.xlsm` | Tables, formulas, VBA macros, shapes, images |
+| Excel | `.xlsx`, `.xlsm` | Tables, formulas, VBA macros, shapes, images (OCR) |
 | Images | `.jpg`, `.jpeg`, `.png`, `.bmp`, `.tiff`, `.tif` | OCR text + metadata |
 
 ## Install
@@ -54,17 +54,25 @@ file2md report.pdf ./data/ image.png
 
 ## Output
 
-Converted `.md` files are written alongside the source file:
+Converted `.md` files are written alongside the source file, preserving the original extension:
 
 ```
-report.pdf  ->  report.md
-slides.pptx ->  slides.md
+report.pdf  ->  report.pdf.md
+slides.pptx ->  slides.pptx.md
+document.docx -> document.docx.md
 ```
+
+### Word (.docx)
+
+The DOCX converter:
+- Preserves original document order (text, tables, images interleaved)
+- Performs OCR on embedded images
+- Formats headings, lists, and tables appropriately
 
 ### Excel (.xlsx / .xlsm)
 
 The Excel converter captures:
 - **Cell values** and **formulas** (displayed beneath values)
 - **Shapes & controls** (buttons, rectangles, textboxes) with assigned macros
-- **Embedded images** with file size and format
+- **Embedded images** with OCR text extraction
 - **VBA macro source code** extracted from the workbook
