@@ -102,16 +102,18 @@ def convert_docx(filepath):
             text_buffer = ""
 
             for para_child in child:
-                if para_child.tag == qn('w:r'):
-                    for t in para_child.iter(qn('w:t')):
-                        if t.text:
-                            text_buffer += t.text
-                elif para_child.tag == qn('w:drawing'):
-                    if text_buffer.strip():
-                        output_text(text_buffer, style, para)
-                        text_buffer = ""
-                    img = _extract_image_from_drawing(para_child, images_map)
+                if para_child.tag != qn('w:r'):
+                    continue
+                for elem in para_child.iter(qn('w:t'), qn('w:drawing')):
+                    if elem.tag == qn('w:t'):
+                        text_buffer += elem.text or ""
+                        continue
+                    img = _extract_image_from_drawing(elem, images_map)
                     if img:
+                        if text_buffer.strip():
+                            output_text(text_buffer, style, para)
+                        text_buffer = ""
+                        flush_list()
                         parts.append(f"\n**Image:** `{img['path']}` ({img['size_bytes']:,} bytes, {img['extension']})\n")
                         if img.get("ocr_text"):
                             parts.append(f"\n**OCR Text:**\n\n{img['ocr_text']}\n")
@@ -120,6 +122,7 @@ def convert_docx(filepath):
                 output_text(text_buffer, style, para)
 
         elif tag == qn('w:tbl'):
+            flush_list()
             tbl = Table(child, doc)
             rows = []
             for i, row in enumerate(tbl.rows):

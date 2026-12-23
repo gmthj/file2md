@@ -5,6 +5,7 @@ from xml.etree import ElementTree as ET
 
 import openpyxl
 from oletools.olevba import VBA_Parser, filter_vba
+from openpyxl.packaging.relationship import get_dependents, get_rels_path
 from openpyxl.worksheet.worksheet import Worksheet
 from PIL import Image
 import pytesseract
@@ -139,6 +140,56 @@ def _extract_shapes_from_drawing(drawing_xml: str) -> list:
     return shapes
 
 
+def _local_name(name: str) -> str:
+    return name.rsplit("}", 1)[-1]
+
+
+def _rel_id(elem):
+    for attr, value in elem.attrib.items():
+        if attr.startswith("{") and _local_name(attr) == "id":
+            return value
+    return None
+
+
+def _get_sheet_drawings(filepath: str) -> dict:
+    """Map sheet name -> {"drawing": path, "legacyDrawing": path} via relationships.
+
+    Part numbers (drawing1.xml, ...) do not follow sheet order, so the links have
+    to be resolved from the workbook and sheet XML.
+    """
+    result = {}
+    try:
+        with zipfile.ZipFile(filepath, "r") as zf:
+            names = set(zf.namelist())
+            workbook_path = "xl/workbook.xml"
+            sheet_paths = {
+                rel.Id: rel.target
+                for rel in get_dependents(zf, get_rels_path(workbook_path))
+            }
+            for sheet in ET.fromstring(zf.read(workbook_path)).iter():
+                if _local_name(sheet.tag) != "sheet":
+                    continue
+                sheet_path = sheet_paths.get(_rel_id(sheet))
+                if sheet_path not in names or get_rels_path(sheet_path) not in names:
+                    continue
+                targets = {
+                    rel.Id: rel.target
+                    for rel in get_dependents(zf, get_rels_path(sheet_path))
+                }
+                drawings = result.setdefault(sheet.get("name"), {})
+                with zf.open(sheet_path) as f:
+                    for _, elem in ET.iterparse(f):
+                        tag = _local_name(elem.tag)
+                        if tag in ("drawing", "legacyDrawing"):
+                            target = targets.get(_rel_id(elem))
+                            if target in names:
+                                drawings[tag] = target
+                        elem.clear()
+    except Exception:
+        pass
+    return result
+
+
 def _extract_images(filepath: str) -> list:
     images = []
     try:
@@ -172,6 +223,7 @@ def convert_xlsx(filepath: str) -> str:
         wb_formulas = openpyxl.load_workbook(filepath, data_only=False)
 
     parts = []
+    sheet_drawings = _get_sheet_drawings(filepath)
 
     for sheet_name in wb_formulas.sheetnames:
         ws = wb_formulas[sheet_name]
@@ -213,9 +265,9 @@ def convert_xlsx(filepath: str) -> str:
 
         try:
             with zipfile.ZipFile(filepath, "r") as zf:
-                sheet_idx = wb_formulas.sheetnames.index(sheet_name) + 1
-                vml_path = f"xl/drawings/vmlDrawing{sheet_idx}.vml"
-                if vml_path in zf.namelist():
+                drawings = sheet_drawings.get(sheet_name, {})
+                vml_path = drawings.get("legacyDrawing")
+                if vml_path:
                     vml_xml = zf.read(vml_path).decode("utf-8", errors="replace")
                     shapes = _extract_shapes_from_vml(vml_xml)
                     if shapes:
@@ -233,8 +285,8 @@ def convert_xlsx(filepath: str) -> str:
                             if desc_parts:
                                 sheet_parts.append(" ".join(desc_parts))
 
-                drawing_path = f"xl/drawings/drawing{sheet_idx}.xml"
-                if drawing_path in zf.namelist():
+                drawing_path = drawings.get("drawing")
+                if drawing_path:
                     drawing_xml = zf.read(drawing_path).decode("utf-8", errors="replace")
                     draw_shapes = _extract_shapes_from_drawing(drawing_xml)
                     if draw_shapes:

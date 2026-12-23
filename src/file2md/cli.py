@@ -46,11 +46,11 @@ def main():
     )
     args = parser.parse_args()
 
-    if args.output and len(args.paths) > 1:
+    files = collect_files(args.paths)
+
+    if args.output and len(files) > 1:
         print("Error: -o/--output can only be used with a single file", file=sys.stderr)
         sys.exit(1)
-
-    files = collect_files(args.paths)
 
     for filepath in files:
         try:
