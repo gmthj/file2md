@@ -7,16 +7,16 @@ Python CLI tool that converts PDF, DOCX, PPTX, XLSX/XLSM, and images to Markdown
 ```bash
 pip install -e .
 ```
-Requires Python 3.9+. No test/lint/typecheck tooling configured.
+Requires Python 3.9+. Tests: `pip install -e ".[dev]"`, then `pytest`. No lint/typecheck tooling configured.
 
 ## Dependencies
-- **Tesseract OCR**: Must be installed separately for image conversion. Windows paths are hardcoded in `src/file2md/converters/image.py` (`C:\Program Files\Tesseract-OCR\tesseract.exe`, `C:\Program Files (x86)\Tesseract-OCR\tesseract.exe`). If not found in PATH, these are tried automatically.
-- **oletools**: Used by the XLSX converter for VBA macro extraction (dependency not listed in `pyproject.toml` — will cause import error if missing).
+- **Tesseract OCR**: Must be installed separately for image conversion. Windows paths are hardcoded in `src/file2md/converters/common.py` (`C:\Program Files\Tesseract-OCR\tesseract.exe`, `C:\Program Files (x86)\Tesseract-OCR\tesseract.exe`). If not found in PATH, these are tried automatically.
+- **oletools**: Used by the XLSX converter for VBA macro extraction.
 
 ## Architecture
 - `src/file2md/cli.py` — argparse CLI, handles file collection and output routing
 - `src/file2md/converter.py` — dispatcher; maps file extensions to converter functions
-- `src/file2md/converters/` — one module per format: `pdf.py`, `docx.py`, `pptx.py`, `xlsx.py`, `image.py`
+- `src/file2md/converters/` — one module per format: `pdf.py`, `docx.py`, `pptx.py`, `xlsx.py`, `image.py`; `common.py` holds shared OCR and Markdown helpers
 
 ## Usage
 ```bash
@@ -31,4 +31,5 @@ file2md ./folder/                         # recursive conversion of all supporte
 - **DOCX converter**: Keeps all elements (text, tables, images) in original document order; performs OCR on embedded images
 - **XLSX converter**: Loads each workbook twice (once with `data_only=True` for values, once with `data_only=False` for formulas), extracts VBA macros, shapes, and performs OCR on embedded images
 - **`--stdout` with multiple files**: adds separators with filenames between outputs
-- **Image OCR**: Silently skips if Tesseract not installed (no error, just a note in output)
+- **Image OCR**: Skips if Tesseract is not installed (no error, just a note in output)
+- **Failures**: a file that fails to convert is reported on stderr and the rest still run; exit code is 1 if any failed

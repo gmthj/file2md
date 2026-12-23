@@ -1,4 +1,3 @@
-import io
 import warnings
 import zipfile
 from xml.etree import ElementTree as ET
@@ -7,8 +6,8 @@ import openpyxl
 from oletools.olevba import VBA_Parser, filter_vba
 from openpyxl.packaging.relationship import get_dependents, get_rels_path
 from openpyxl.worksheet.worksheet import Worksheet
-from PIL import Image
-import pytesseract
+
+from .common import embedded_image_markdown, markdown_table
 
 
 def _get_used_bounds(ws):
@@ -88,9 +87,8 @@ def _extract_shapes_from_vml(vml_xml: str) -> list:
 
         anchor = shape.find("{urn:schemas-microsoft-com:office:excel}ClientData")
         if anchor is not None:
-            obj_type = anchor.find("{urn:schemas-microsoft-com:office:excel}ObjectType")
-            if obj_type is not None:
-                info["object_type"] = obj_type.text
+            if anchor.get("ObjectType"):
+                info["object_type"] = anchor.get("ObjectType")
             macro = anchor.find("{urn:schemas-microsoft-com:office:excel}FmlaMacro")
             if macro is not None:
                 info["macro"] = macro.text
@@ -196,24 +194,43 @@ def _extract_images(filepath: str) -> list:
         with zipfile.ZipFile(filepath, "r") as zf:
             for name in zf.namelist():
                 if name.startswith("xl/media/"):
-                    data = zf.read(name)
-                    img_info = {
-                        "path": name,
-                        "size_bytes": len(data),
-                        "extension": name.rsplit(".", 1)[-1] if "." in name else "unknown",
-                    }
-                    try:
-                        img = Image.open(io.BytesIO(data))
-                        ocr_text = pytesseract.image_to_string(img).strip()
-                        img.close()
-                        if ocr_text:
-                            img_info["ocr_text"] = ocr_text
-                    except Exception:
-                        pass
-                    images.append(img_info)
+                    images.append(embedded_image_markdown(name, zf.read(name)))
     except (zipfile.BadZipFile, KeyError):
         pass
     return images
+
+
+def _cell_text(cell, value) -> str:
+    """Cached value, followed by the formula if there is one."""
+    text = "" if value is None else str(value)
+    formula = getattr(cell.value, "text", None) or cell.value  # ArrayFormula has .text
+    if isinstance(formula, str) and cell.data_type == "f":
+        # No cached value means the file was never calculated by a spreadsheet app
+        return f"{text} `{formula.replace('_xlfn.', '')}`".strip()
+    return text
+
+
+def _sheet_table(ws, ws_vals) -> str:
+    bounds = _get_used_bounds(ws)
+    if bounds is None:
+        return "_(empty sheet)_"
+    min_r, max_r, min_c, max_c = bounds
+    return markdown_table([
+        [
+            _cell_text(ws.cell(row=r, column=c), ws_vals.cell(row=r, column=c).value)
+            for c in range(min_c, max_c + 1)
+        ]
+        for r in range(min_r, max_r + 1)
+    ])
+
+
+def _sheet_comments(ws) -> list:
+    return [
+        f"- `{cell.coordinate}`: {' '.join(cell.comment.text.split())}"
+        for row in ws.iter_rows()
+        for cell in row
+        if cell.comment and cell.comment.text
+    ]
 
 
 def convert_xlsx(filepath: str) -> str:
@@ -236,32 +253,12 @@ def convert_xlsx(filepath: str) -> str:
             parts.append("\n".join(sheet_parts))
             continue
 
-        bounds = _get_used_bounds(ws)
-        if bounds is None:
-            sheet_parts.append("_(empty sheet)_")
-            parts.append("\n".join(sheet_parts))
-            continue
+        sheet_parts.append(_sheet_table(ws, ws_vals))
 
-        min_r, max_r, min_c, max_c = bounds
-        rows = []
-        for r in range(min_r, max_r + 1):
-            cells = []
-            for c in range(min_c, max_c + 1):
-                cell = ws.cell(row=r, column=c)
-                val = ws_vals.cell(row=r, column=c).value
-                formula = cell.value
-                if formula and isinstance(formula, str) and formula.startswith("="):
-                    val_str = str(val) if val is not None else "#N/A"
-                    display_formula = formula.replace("_xlfn.", "")
-                    cells.append(f"{val_str}\n`{display_formula}`")
-                else:
-                    cells.append(str(val) if val is not None else "")
-            line = "| " + " | ".join(c.replace("|", "\\|").replace("\n", " ") for c in cells) + " |"
-            rows.append(line)
-            if r == min_r:
-                rows.append("| " + " | ".join(["---"] * (max_c - min_c + 1)) + " |")
-
-        sheet_parts.append("\n".join(rows))
+        comments = _sheet_comments(ws)
+        if comments:
+            sheet_parts.append("\n### Comments\n")
+            sheet_parts.extend(comments)
 
         try:
             with zipfile.ZipFile(filepath, "r") as zf:
@@ -269,7 +266,10 @@ def convert_xlsx(filepath: str) -> str:
                 vml_path = drawings.get("legacyDrawing")
                 if vml_path:
                     vml_xml = zf.read(vml_path).decode("utf-8", errors="replace")
-                    shapes = _extract_shapes_from_vml(vml_xml)
+                    shapes = [
+                        shape for shape in _extract_shapes_from_vml(vml_xml)
+                        if shape.get("object_type") != "Note"  # listed under Comments
+                    ]
                     if shapes:
                         sheet_parts.append("\n### Shapes & Controls\n")
                         for shape in shapes:
@@ -306,16 +306,12 @@ def convert_xlsx(filepath: str) -> str:
 
         parts.append("\n".join(sheet_parts))
 
-    all_images = _extract_images(filepath)
-    if all_images:
-        parts.append("\n## Embedded Images\n")
-        for img in all_images:
-            parts.append(f"- `{img['path']}` ({img['size_bytes']:,} bytes, {img['extension']})")
-            if img.get("ocr_text"):
-                parts.append(f"  - **OCR Text:**\n\n{img['ocr_text']}\n")
+    images = _extract_images(filepath)
+    if images:
+        parts.append("## Embedded Images\n\n" + "\n\n".join(images))
 
     vba_section = _extract_vba(filepath)
     if vba_section:
-        parts.append(vba_section)
+        parts.append(vba_section.strip())
 
     return "\n\n---\n\n".join(parts)

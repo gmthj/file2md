@@ -8,34 +8,34 @@ The notes below add to AGENTS.md. Where the two disagree, this file matches the 
 
 ## Running from source
 
-`pip install -e .` does not install `oletools`, and `converter.py` imports every converter eagerly, so without it the whole CLI fails, not just XLSX:
-
-```bash
-pip install -e . oletools
-```
-
 The `file2md` command runs whichever checkout was last installed with `-e`, which may not be this one (e.g. in a git worktree). To be sure you are running this checkout's code, from the repo root:
 
 ```powershell
 $env:PYTHONPATH = "src"; python -m file2md path\to\file.docx --stdout
 ```
 
-There are no tests; verify changes by converting a sample file with `--stdout`.
+## Tests
+
+```bash
+pip install -e ".[dev]"
+pytest
+pytest tests/test_docx.py::test_numbered_and_nested_lists   # single test
+```
+
+Tests always run against this checkout's `src`. They build their input files on the fly and replace OCR with a stub (`tests/conftest.py`), so real Tesseract output is only exercised by running the CLI on a sample file.
 
 ## Converter contract
 
 Each converter is a function `convert_<format>(filepath) -> str` returning the complete Markdown. Converters never write files or print; `cli.py` does all output. To add a format, write the converter and register its extensions in `HANDLERS` in `converter.py`; directory scanning picks them up from there.
 
-`cli.py` stops the whole run at the first conversion that raises, so converters swallow errors in optional extras (OCR, VBA, shapes) and only let failures of the main content propagate.
+`cli.py` reports a converter that raises and moves on to the next file. Converters should therefore raise when the main content can't be read, but swallow errors in optional extras (OCR, VBA, shapes, charts) so the rest of the file is still output.
 
-## Cross-module coupling
-
-- **Tesseract path**: `image.py` sets pytesseract's global `tesseract_cmd` at import time. `docx.py` and `xlsx.py` call pytesseract directly and rely on `converter.py` having imported `image.py`. Importing either one on its own skips the Windows path fallback.
-- **OCR is implemented three times**, in `image.py`, `docx.py` and `xlsx.py`. Only `image.py` reports missing Tesseract in the output; the other two drop OCR text silently.
-- **DOCX and XLSX read the file twice**: through their library, and as a raw zip for what the library doesn't expose (images, VML/drawing shapes).
+All OCR goes through `converters/common.py`, which also sets the Tesseract path on import. Don't call pytesseract from a converter. Build tables with `markdown_table`, which escapes pipes and flattens newlines in cells.
 
 ## Format details that are easy to break
 
+- **DOCX content is read by walking the XML** (`_walk`, `_iter_blocks`), because python-docx's `runs` and `paragraphs` skip hyperlinks, content controls and images. Tracked deletions and the table of contents are skipped on purpose.
 - **DOCX lists are buffered** in `list_items`; call `flush_list()` before appending anything else to `parts`, or the output order changes.
-- **DOCX images inside table cells are not output**: tables are rendered from `cell.text` only.
+- **XLSX workbooks are read three ways**: openpyxl for values, openpyxl for formulas, and the raw zip for images and shapes.
 - **XLSX drawing part numbers don't follow sheet order**: resolve them through relationships with `_get_sheet_drawings`, never by building `drawing{N}.xml` from the sheet index.
+- **PDF pages are only OCR'd when they have no text layer**, so text inside images on ordinary pages is not extracted.

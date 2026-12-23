@@ -6,10 +6,10 @@ Convert files to lightweight Markdown for efficient LLM token usage.
 
 | Format | Extension | Notes |
 |---|---|---|
-| PDF | `.pdf` | Page-by-page text extraction |
-| Word | `.docx` | Headings, paragraphs, lists, tables, images (OCR) in original order |
-| PowerPoint | `.pptx` | Slides as sections, bullets as lists |
-| Excel | `.xlsx`, `.xlsm` | Tables, formulas, VBA macros, shapes, images (OCR) |
+| PDF | `.pdf` | Page-by-page text extraction, OCR for scanned pages |
+| Word | `.docx` | Headings, paragraphs, links, lists, tables, images (OCR) in original order |
+| PowerPoint | `.pptx` | Slides as sections, bullets as lists, tables, charts, images (OCR), speaker notes |
+| Excel | `.xlsx`, `.xlsm` | Tables, formulas, comments, VBA macros, shapes, images (OCR) |
 | Images | `.jpg`, `.jpeg`, `.png`, `.bmp`, `.tiff`, `.tif` | OCR text + metadata |
 
 ## Install
@@ -20,7 +20,7 @@ pip install -e .
 
 ### Image OCR
 
-Image conversion uses [Tesseract](https://github.com/tesseract-ocr/tesseract). Install it separately for your OS:
+OCR of images, embedded pictures and scanned PDF pages uses [Tesseract](https://github.com/tesseract-ocr/tesseract). Install it separately for your OS:
 
 ```bash
 # Windows
@@ -72,7 +72,8 @@ The DOCX converter:
 ### Excel (.xlsx / .xlsm)
 
 The Excel converter captures:
-- **Cell values** and **formulas** (displayed beneath values)
+- **Cell values** and **formulas** (displayed after values)
+- **Cell comments**
 - **Shapes & controls** (buttons, rectangles, textboxes) with assigned macros
 - **Embedded images** with OCR text extraction
 - **VBA macro source code** extracted from the workbook

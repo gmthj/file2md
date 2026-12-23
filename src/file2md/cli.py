@@ -2,10 +2,6 @@ import argparse
 import os
 import sys
 
-if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
-    import io
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-
 from .converter import convert, is_supported
 
 
@@ -15,8 +11,11 @@ def collect_files(paths):
         if os.path.isfile(path):
             files.append(path)
         elif os.path.isdir(path):
-            for root, _dirs, filenames in os.walk(path):
+            for root, dirs, filenames in os.walk(path):
+                dirs.sort()
                 for filename in sorted(filenames):
+                    if filename.startswith("~$"):  # lock file of an open Office document
+                        continue
                     filepath = os.path.join(root, filename)
                     if is_supported(filepath):
                         files.append(filepath)
@@ -46,18 +45,27 @@ def main():
     )
     args = parser.parse_args()
 
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
     files = collect_files(args.paths)
+    if not files:
+        print("Error: no supported files found", file=sys.stderr)
+        sys.exit(1)
 
     if args.output and len(files) > 1:
         print("Error: -o/--output can only be used with a single file", file=sys.stderr)
         sys.exit(1)
 
+    failed = 0
     for filepath in files:
         try:
             md = convert(filepath)
         except Exception as e:
             print(f"Error converting {filepath}: {e}", file=sys.stderr)
-            sys.exit(1)
+            failed += 1
+            continue
 
         if args.stdout:
             header = f"\n{'='*60}\n## {filepath}\n{'='*60}\n" if len(files) > 1 else ""
@@ -70,6 +78,11 @@ def main():
             with open(out_path, "w", encoding="utf-8") as f:
                 f.write(md)
             print(f"Converted: {filepath} -> {out_path}")
+
+    if failed:
+        if len(files) > 1:
+            print(f"{failed} of {len(files)} files failed", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

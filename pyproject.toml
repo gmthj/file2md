@@ -14,7 +14,16 @@ dependencies = [
     "openpyxl>=3.1.0",
     "pytesseract>=0.3.10",
     "Pillow>=10.0.0",
+    "oletools>=0.60",
 ]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
 
 [project.scripts]
 file2md = "file2md.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+filterwarnings = ["ignore::DeprecationWarning:oletools"]

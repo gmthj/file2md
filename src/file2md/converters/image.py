@@ -1,46 +1,38 @@
 import os
-import shutil
 
-from PIL import Image
-import pytesseract
+from PIL import Image, ImageSequence
 
-TESSERACT_PATHS = [
-    r"C:\Program Files\Tesseract-OCR\tesseract.exe",
-    r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
-]
-
-
-def _set_tesseract_path():
-    if not shutil.which("tesseract"):
-        for path in TESSERACT_PATHS:
-            if os.path.isfile(path):
-                pytesseract.pytesseract.tesseract_cmd = path
-                return
-
-
-_set_tesseract_path()
+from .common import ocr_image
 
 
 def convert_image(filepath: str) -> str:
-    img = Image.open(filepath)
-    width, height = img.size
-    fmt = img.format
-    file_size = os.path.getsize(filepath)
+    with Image.open(filepath) as img:
+        width, height = img.size
+        fmt = img.format
+        pages = getattr(img, "n_frames", 1) if fmt == "TIFF" else 1
 
-    md = []
-    md.append(f"**Image:** `{os.path.basename(filepath)}`")
-    md.append(f"- **Dimensions:** {width} x {height} px")
-    md.append(f"- **Format:** {fmt}")
-    md.append(f"- **File size:** {file_size:,} bytes")
+        md = []
+        md.append(f"**Image:** `{os.path.basename(filepath)}`")
+        md.append(f"- **Dimensions:** {width} x {height} px")
+        md.append(f"- **Format:** {fmt}")
+        if pages > 1:
+            md.append(f"- **Pages:** {pages}")
+        md.append(f"- **File size:** {os.path.getsize(filepath):,} bytes")
 
-    try:
-        text = pytesseract.image_to_string(img).strip()
-        if text:
-            md.append(f"\n### Extracted text\n\n{text}")
-        else:
-            md.append("\n_(No text detected in image)_")
-    except pytesseract.TesseractNotFoundError:
-        md.append("\n_(OCR skipped: Tesseract not installed)_")
+        texts = []
+        note = ""
+        frames = ImageSequence.Iterator(img) if pages > 1 else [img]
+        for page_num, frame in enumerate(frames, 1):
+            text, note = ocr_image(frame)
+            if note:
+                break
+            if text:
+                texts.append(f"#### Page {page_num}\n\n{text}" if pages > 1 else text)
 
-    img.close()
+    if texts:
+        md.append("\n### Extracted text\n\n" + "\n\n".join(texts))
+    if note:
+        md.append(f"\n{note}")
+    elif not texts:
+        md.append("\n_(No text detected in image)_")
     return "\n".join(md)
