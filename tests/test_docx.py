@@ -1,4 +1,5 @@
 from docx import Document
+from docx.enum.style import WD_STYLE_TYPE
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 
@@ -81,3 +82,48 @@ def test_content_control_kept_and_deleted_text_dropped(tmp_path):
         "</w:p></w:sdtContent></w:sdt>"
     ))
     assert render(doc, tmp_path) == "kept"
+
+
+def body_xml(xml):
+    doc = Document()
+    math = 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
+    for elem in reversed(parse_xml(f"<w:body {nsdecls('w')} {math}>{xml}</w:body>")):
+        doc.element.body.insert(0, elem)
+    return doc
+
+
+def test_equation_becomes_latex(tmp_path):
+    doc = body_xml(
+        "<w:p><m:oMath><m:f><m:num><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e>"
+        "<m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:num>"
+        "<m:den><m:r><m:t>3</m:t></m:r></m:den></m:f></m:oMath></w:p>"
+    )
+    assert render(doc, tmp_path) == r"$\frac{x^{2}}{3}$"
+
+
+def test_merged_cells_keep_columns_aligned(tmp_path):
+    doc = Document()
+    table = doc.add_table(3, 3)
+    for r in range(3):
+        for c in range(3):
+            table.cell(r, c).text = f"{r}{c}"
+    table.cell(0, 1).merge(table.cell(0, 2)).text = "wide"
+    table.cell(1, 0).merge(table.cell(2, 0)).text = "tall"
+    assert render(doc, tmp_path).splitlines() == [
+        "| 00 | wide |  |", "| --- | --- | --- |", "| tall | 11 | 12 |", "|  | 21 | 22 |",
+    ]
+
+
+def test_custom_style_inherits_heading(tmp_path):
+    doc = Document()
+    style = doc.styles.add_style("Chapter", WD_STYLE_TYPE.PARAGRAPH)
+    style.base_style = doc.styles["Heading 2"]
+    doc.add_paragraph("One", style="Chapter")
+    assert render(doc, tmp_path) == "## One"
+
+
+def test_comments(tmp_path):
+    doc = Document()
+    run = doc.add_paragraph("text").runs[0]
+    doc.add_comment(run, text="check", author="Reviewer")
+    assert render(doc, tmp_path) == "text[^c1]\n\n[^c1]: Comment by Reviewer: check"

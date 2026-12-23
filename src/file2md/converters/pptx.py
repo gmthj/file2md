@@ -1,8 +1,15 @@
 import os
 
+from lxml import etree
 from pptx import Presentation
+from pptx.enum.shapes import PP_PLACEHOLDER
+from pptx.oxml.ns import qn
 
-from .common import embedded_image_markdown, markdown_table
+from .markdown import join_parts, markdown_link, markdown_table, one_line
+from .ocr import EmbeddedImages
+
+A_R, A_BR, A_FLD, A_T, A_P = (qn(t) for t in ("a:r", "a:br", "a:fld", "a:t", "a:p"))
+DIAGRAM = "{http://schemas.openxmlformats.org/drawingml/2006/diagram}"
 
 
 def _iter_shapes(shapes):
@@ -13,21 +20,49 @@ def _iter_shapes(shapes):
             yield shape
 
 
-def _one_line(text: str) -> str:
-    return " ".join(text.split())
+def _paragraph_text(para, part) -> str:
+    """Paragraph text including links, which python-pptx leaves out."""
+    text = ""
+    for child in para._p:
+        if child.tag == A_BR:
+            text += " "
+        elif child.tag in (A_R, A_FLD):
+            run = child.findtext(A_T) or ""
+            link = child.find(f"{qn('a:rPr')}/{qn('a:hlinkClick')}")
+            rel = part.rels.get(link.get(qn("r:id"))) if link is not None else None
+            if rel is not None and rel.is_external:
+                run = markdown_link(run, rel.target_ref)
+            text += run
+    return one_line(text)
+
+
+def _text_markdown(shape) -> str:
+    lines = []
+    for para in shape.text_frame.paragraphs:
+        text = _paragraph_text(para, shape.part)
+        if text:
+            lines.append(f"{'  ' * para.level}- {text}")
+    return "\n".join(lines)
+
+
+def _table_markdown(table) -> str:
+    return markdown_table([
+        ["" if cell.is_spanned else cell.text for cell in row.cells] for row in table.rows
+    ])
 
 
 def _chart_markdown(chart) -> str:
     title = ""
     if chart.has_title and chart.chart_title.has_text_frame:
-        title = _one_line(chart.chart_title.text_frame.text)
+        title = one_line(chart.chart_title.text_frame.text)
     md = f"**Chart:** {title}".rstrip()
     try:
         series = [s for plot in chart.plots for s in plot.series]
         rows = [[""] + [str(s.name) for s in series]]
+        columns = [s.values for s in series]
         for i, category in enumerate(chart.plots[0].categories):
-            values = [s.values[i] if i < len(s.values) else None for s in series]
-            rows.append([str(category)] + ["" if v is None else str(v) for v in values])
+            values = [col[i] if i < len(col) else None for col in columns]
+            rows.append([str(category)] + ["" if v is None else f"{v:.15g}" for v in values])
         if len(rows) > 1:
             md += "\n\n" + markdown_table(rows)
     except Exception:
@@ -35,51 +70,67 @@ def _chart_markdown(chart) -> str:
     return md
 
 
-def _image_markdown(shape) -> str:
+def _smartart_markdown(shape) -> str:
+    """SmartArt keeps its text in a separate diagram data part."""
+    try:
+        ids = next(shape._element.iter(f"{DIAGRAM}relIds"), None)
+        if ids is None:
+            return ""
+        root = etree.fromstring(shape.part.related_part(ids.get(qn("r:dm"))).blob)
+        texts = (
+            one_line("".join(t.text or "" for t in para.iter(A_T)))
+            for point in root.iter(f"{DIAGRAM}pt")
+            for para in point.iter(A_P)
+        )
+        return "\n".join(f"- {text}" for text in texts if text)
+    except Exception:
+        return ""
+
+
+def _image_markdown(shape, images):
     try:
         image = shape.image
-        name = image.filename or f"{shape.name}.{image.ext}"
-        return embedded_image_markdown(os.path.basename(name), image.blob)
     except (AttributeError, KeyError, ValueError):
         return ""  # not a picture, or a linked picture that is not embedded
+    name = image.filename or f"{shape.name}.{image.ext}"
+    return images.markdown(os.path.basename(name), image.blob)
 
 
-def _text_markdown(text_frame) -> str:
-    return "\n".join(
-        f"{'  ' * para.level}- {_one_line(para.text)}"
-        for para in text_frame.paragraphs
-        if para.text.strip()
-    )
+def _shape_markdown(shape, images):
+    if getattr(shape, "has_table", False):
+        return _table_markdown(shape.table)
+    if getattr(shape, "has_chart", False):
+        return _chart_markdown(shape.chart)
+    if shape.has_text_frame:
+        return _text_markdown(shape)
+    return _image_markdown(shape, images) or _smartart_markdown(shape)
+
+
+def _is_slide_number(shape) -> bool:
+    return shape.is_placeholder and shape.placeholder_format.type == PP_PLACEHOLDER.SLIDE_NUMBER
 
 
 def convert_pptx(filepath: str) -> str:
-    prs = Presentation(filepath)
     parts = []
+    images = EmbeddedImages()
 
-    for slide_num, slide in enumerate(prs.slides, 1):
-        parts.append(f"## Slide {slide_num}")
+    for slide_num, slide in enumerate(Presentation(filepath).slides, 1):
+        hidden = " (hidden)" if slide._element.get("show") in ("0", "false") else ""
+        parts.append(f"## Slide {slide_num}{hidden}")
 
         title = slide.shapes.title
         if title is not None and title.text.strip():
-            parts.append(f"### {_one_line(title.text)}")
+            parts.append(f"### {one_line(title.text)}")
 
         for shape in _iter_shapes(slide.shapes):
             if title is not None and shape._element is title._element:
                 continue
-            if getattr(shape, "has_table", False):
-                md = markdown_table([[c.text for c in row.cells] for row in shape.table.rows])
-            elif getattr(shape, "has_chart", False):
-                md = _chart_markdown(shape.chart)
-            elif shape.has_text_frame:
-                md = _text_markdown(shape.text_frame)
-            else:
-                md = _image_markdown(shape)
-            if md:
-                parts.append(md)
+            if not _is_slide_number(shape):
+                parts.append(_shape_markdown(shape, images))
 
         if slide.has_notes_slide:
             notes = slide.notes_slide.notes_text_frame
             if notes is not None and notes.text.strip():
                 parts.append(f"**Notes:** {notes.text.strip()}")
 
-    return "\n\n".join(parts)
+    return join_parts(parts)

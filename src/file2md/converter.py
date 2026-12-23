@@ -1,35 +1,35 @@
+"""Maps file extensions to converters, importing each one only when needed."""
+import importlib
 import os
 
-from .converters.pdf import convert_pdf
-from .converters.docx import convert_docx
-from .converters.pptx import convert_pptx
-from .converters.xlsx import convert_xlsx
-from .converters.image import convert_image
-
-HANDLERS = {
-    ".pdf": convert_pdf,
-    ".docx": convert_docx,
-    ".pptx": convert_pptx,
-    ".xlsx": convert_xlsx,
-    ".xlsm": convert_xlsx,
-    ".jpg": convert_image,
-    ".jpeg": convert_image,
-    ".png": convert_image,
-    ".bmp": convert_image,
-    ".tiff": convert_image,
-    ".tif": convert_image,
+IMAGE_EXTENSIONS = {
+    ".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".webp", ".gif",
 }
 
-SUPPORTED_EXTENSIONS = set(HANDLERS.keys())
+# extension -> module in file2md.converters; module "x" provides convert_x(filepath)
+HANDLERS = {
+    ".pdf": "pdf",
+    ".docx": "docx",
+    ".pptx": "pptx",
+    ".pptm": "pptx",
+    ".xlsx": "xlsx",
+    ".xlsm": "xlsx",
+    **{ext: "image" for ext in IMAGE_EXTENSIONS},
+}
+
+
+def _extension(filepath: str) -> str:
+    return os.path.splitext(filepath)[1].lower()
 
 
 def convert(filepath: str) -> str:
-    ext = os.path.splitext(filepath)[1].lower()
-    handler = HANDLERS.get(ext)
-    if not handler:
-        raise ValueError(f"Unsupported file type: {ext}")
-    return handler(filepath)
+    ext = _extension(filepath)
+    name = HANDLERS.get(ext)
+    if not name:
+        raise ValueError(f"Unsupported file type: {ext or 'no extension'}")
+    module = importlib.import_module(f".converters.{name}", __package__)
+    return getattr(module, f"convert_{name}")(filepath)
 
 
 def is_supported(filepath: str) -> bool:
-    return os.path.splitext(filepath)[1].lower() in SUPPORTED_EXTENSIONS
+    return _extension(filepath) in HANDLERS

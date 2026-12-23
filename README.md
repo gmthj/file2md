@@ -6,11 +6,11 @@ Convert files to lightweight Markdown for efficient LLM token usage.
 
 | Format | Extension | Notes |
 |---|---|---|
-| PDF | `.pdf` | Page-by-page text extraction, OCR for scanned pages |
-| Word | `.docx` | Headings, paragraphs, links, lists, tables, images (OCR) in original order |
-| PowerPoint | `.pptx` | Slides as sections, bullets as lists, tables, charts, images (OCR), speaker notes |
-| Excel | `.xlsx`, `.xlsm` | Tables, formulas, comments, VBA macros, shapes, images (OCR) |
-| Images | `.jpg`, `.jpeg`, `.png`, `.bmp`, `.tiff`, `.tif` | OCR text + metadata |
+| PDF | `.pdf` | Text by page, headings, ruled tables, OCR for scanned pages |
+| Word | `.docx` | Headings, paragraphs, links, lists, tables, equations (LaTeX), footnotes, comments, images (OCR) in original order |
+| PowerPoint | `.pptx`, `.pptm` | Slides as sections, bullets as lists, tables, charts, SmartArt, images (OCR), speaker notes |
+| Excel | `.xlsx`, `.xlsm` | Tables, formulas, comments, charts, VBA macros, shapes, images (OCR) |
+| Images | `.jpg`, `.jpeg`, `.png`, `.bmp`, `.tiff`, `.tif`, `.webp`, `.gif` | OCR text + metadata |
 
 ## Install
 
@@ -48,8 +48,15 @@ file2md document.docx --stdout
 # Directory — recursively converts all supported files
 file2md ./folder/
 
-# Mixed files and directories
-file2md report.pdf ./data/ image.png
+# Mixed files, directories and wildcards
+file2md report.pdf ./data/ "scans/*.png"
+
+# Skip OCR, or OCR another language (needs its Tesseract language pack)
+file2md ./folder/ --no-ocr
+file2md scan.pdf --ocr-lang deu
+
+# Limit how many files are converted at the same time
+file2md ./folder/ -j 2
 ```
 
 ## Output
@@ -73,7 +80,8 @@ The DOCX converter:
 
 The Excel converter captures:
 - **Cell values** and **formulas** (displayed after values)
-- **Cell comments**
+- **Cell comments** and **charts** (title and data ranges)
+- Runs of empty rows or columns are shortened to one
 - **Shapes & controls** (buttons, rectangles, textboxes) with assigned macros
 - **Embedded images** with OCR text extraction
 - **VBA macro source code** extracted from the workbook

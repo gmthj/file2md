@@ -26,16 +26,20 @@ Tests always run against this checkout's `src`. They build their input files on 
 
 ## Converter contract
 
-Each converter is a function `convert_<format>(filepath) -> str` returning the complete Markdown. Converters never write files or print; `cli.py` does all output. To add a format, write the converter and register its extensions in `HANDLERS` in `converter.py`; directory scanning picks them up from there.
+Each converter is a function `convert_<module>(filepath) -> str` returning the complete Markdown. Converters never write files or print; `cli.py` does all output. To add a format, write the converter and add its extensions to `HANDLERS` in `converter.py`; directory scanning picks them up from there.
 
 `cli.py` reports a converter that raises and moves on to the next file. Converters should therefore raise when the main content can't be read, but swallow errors in optional extras (OCR, VBA, shapes, charts) so the rest of the file is still output.
 
-All OCR goes through `converters/common.py`, which also sets the Tesseract path on import. Don't call pytesseract from a converter. Build tables with `markdown_table`, which escapes pipes and flattens newlines in cells.
+## Performance design
+
+- **Imports are lazy.** `converter.py` imports a converter only when a file needs it, and pytesseract and oletools load on first use. A top-level import of a format library in `cli.py`, `converter.py` or `ocr.py` slows down every run (a test guards this).
+- **Files run in worker processes, OCR in threads.** PyMuPDF is not thread-safe, so files are never converted in threads. `ocr.py` settings are per process; `cli.py` passes them to workers through the pool initializer.
+- **OCR is asynchronous.** `EmbeddedImages.markdown` may return a `Future`, so put its result in a list and combine with `join_parts`, not `str.join`. The queue is bounded: code running inside the OCR pool must not submit to it, or it can deadlock.
 
 ## Format details that are easy to break
 
-- **DOCX content is read by walking the XML** (`_walk`, `_iter_blocks`), because python-docx's `runs` and `paragraphs` skip hyperlinks, content controls and images. Tracked deletions and the table of contents are skipped on purpose.
-- **DOCX lists are buffered** in `list_items`; call `flush_list()` before appending anything else to `parts`, or the output order changes.
-- **XLSX workbooks are read three ways**: openpyxl for values, openpyxl for formulas, and the raw zip for images and shapes.
-- **XLSX drawing part numbers don't follow sheet order**: resolve them through relationships with `_get_sheet_drawings`, never by building `drawing{N}.xml` from the sheet index.
-- **PDF pages are only OCR'd when they have no text layer**, so text inside images on ordinary pages is not extracted.
+- **DOCX is read from the raw XML** (`_walk`, `_iter_children`), because python-docx skips hyperlinks, content controls, notes and images, and is slow on styles and tables. Tracked deletions and the table of contents are skipped on purpose.
+- **DOCX lists are buffered** in `list_items`; call `_flush_list()` before appending anything else to `parts`, or the output order changes.
+- **XLSX cells come from `ws._cells`**, not `iter_rows()`, which creates every cell up to the furthest one and can take minutes.
+- **XLSX part numbers don't follow sheet order**: resolve parts through relationships as `xlsx_package.Package` does, never by building `drawing{N}.xml` from the sheet index.
+- **PDF pages are OCR'd only if they look like scans** (`_is_scan`), so text inside images on ordinary pages is not extracted. PyMuPDF's table finder prints an advert to stdout, which `pdf.py` turns off.

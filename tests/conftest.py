@@ -2,6 +2,8 @@ import pytesseract
 import pytest
 from PIL import Image
 
+from file2md.converters import ocr
+
 
 @pytest.fixture(autouse=True)
 def fake_ocr(monkeypatch):
@@ -22,3 +24,9 @@ def png(tmp_path):
     path = tmp_path / "pic.png"
     Image.new("RGB", (40, 20), "white").save(path)
     return str(path)
+
+
+@pytest.fixture(autouse=True)
+def reset_ocr_settings():
+    yield
+    ocr.configure()

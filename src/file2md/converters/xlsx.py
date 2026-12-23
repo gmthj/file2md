@@ -1,317 +1,158 @@
+import datetime
 import warnings
-import zipfile
-from xml.etree import ElementTree as ET
 
 import openpyxl
-from oletools.olevba import VBA_Parser, filter_vba
-from openpyxl.packaging.relationship import get_dependents, get_rels_path
+from openpyxl.styles.numbers import is_date_format, is_timedelta_format
+from openpyxl.utils.datetime import from_excel
 from openpyxl.worksheet.worksheet import Worksheet
 
-from .common import embedded_image_markdown, markdown_table
+from .markdown import join_parts, markdown_link, markdown_table, one_line
+from .ocr import EmbeddedImages
+from .xlsx_package import Package
 
 
-def _get_used_bounds(ws):
-    min_r, max_r, min_c, max_c = None, None, None, None
-    for row in ws.iter_rows():
-        for cell in row:
-            val = cell.value
-            if val is not None and str(val).strip():
-                r, c = cell.row, cell.column
-                if min_r is None or r < min_r:
-                    min_r = r
-                if max_r is None or r > max_r:
-                    max_r = r
-                if min_c is None or c < min_c:
-                    min_c = c
-                if max_c is None or c > max_c:
-                    max_c = c
-    if min_r is None:
-        return None
-    return min_r, max_r, min_c, max_c
-
-
-def _extract_vba(filepath: str) -> str:
-    parts = []
-    try:
-        with zipfile.ZipFile(filepath, "r") as zf:
-            if "xl/vbaProject.bin" not in zf.namelist():
-                return ""
-            zf.read("xl/vbaProject.bin")
-    except (zipfile.BadZipFile, KeyError):
+def _format_value(value) -> str:
+    if value is None:
         return ""
+    if isinstance(value, float):
+        return f"{value:.15g}"  # the precision Excel shows; hides 0.30000000000000004
+    if isinstance(value, datetime.datetime) and value.time() == datetime.time():
+        return value.date().isoformat()
+    return str(value)
 
+
+def _format_cached(cached, number_format: str, epoch) -> str:
+    """Format the calculated value of a formula, given as (cell type, raw text)."""
+    kind, raw = cached
+    if kind == "b":
+        return str(raw == "1")
+    if kind != "n":
+        return raw
     try:
-        vba_parser = VBA_Parser(filepath)
-        if not vba_parser.detect_vba_macros():
-            return ""
-        macros = vba_parser.extract_all_macros()
-        if not macros:
-            return ""
-
-        parts.append("\n## VBA Macros\n")
-        seen_modules = set()
-        for _, stream_path, vba_filename, vba_code in macros:
-            key = (vba_filename, stream_path)
-            if key in seen_modules:
-                continue
-            seen_modules.add(key)
-            filtered = filter_vba(vba_code)
-            if filtered.strip():
-                parts.append(f"### `{vba_filename}` ({stream_path})\n")
-                parts.append(f"```vba\n{filtered.strip()}\n```\n")
-    except Exception:
-        pass
-
-    return "\n".join(parts)
+        number = float(raw)
+        if is_date_format(number_format):
+            is_duration = is_timedelta_format(number_format)
+            return _format_value(from_excel(number, epoch, timedelta=is_duration))
+        return _format_value(number)
+    except (ValueError, OverflowError):
+        return raw
 
 
-def _extract_shapes_from_vml(vml_xml: str) -> list:
-    shapes = []
-    try:
-        root = ET.fromstring(vml_xml)
-    except ET.ParseError:
-        return shapes
-
-    for shape in root.iter("{urn:schemas-microsoft-com:vml}shape"):
-        info = {}
-        style = shape.get("style", "")
-        info["name"] = shape.get("id", "")
-        info["type"] = shape.get("type", "")
-        info["style"] = style
-
-        textbox = shape.find("{urn:schemas-microsoft-com:vml}textbox")
-        if textbox is not None:
-            text_content = "".join(textbox.itertext()).strip()
-            if text_content:
-                info["text"] = text_content
-
-        anchor = shape.find("{urn:schemas-microsoft-com:office:excel}ClientData")
-        if anchor is not None:
-            if anchor.get("ObjectType"):
-                info["object_type"] = anchor.get("ObjectType")
-            macro = anchor.find("{urn:schemas-microsoft-com:office:excel}FmlaMacro")
-            if macro is not None:
-                info["macro"] = macro.text
-            anchor_text = anchor.find("{urn:schemas-microsoft-com:office:excel}Anchor")
-            if anchor_text is not None and anchor_text.text:
-                info["cell_anchor"] = anchor_text.text.strip()
-
-        shapes.append(info)
-    return shapes
+def _formula(cell) -> str:
+    formula = getattr(cell.value, "text", cell.value)  # ArrayFormula keeps it in .text
+    return formula.replace("_xlfn.", "") if isinstance(formula, str) else ""
 
 
-def _extract_shapes_from_drawing(drawing_xml: str) -> list:
-    shapes = []
-    try:
-        root = ET.fromstring(drawing_xml)
-    except ET.ParseError:
-        return shapes
-
-    xdr = "{http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing}"
-    a = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
-
-    for sp in root.iter(f"{xdr}sp"):
-        info = {}
-        macro_attr = sp.get("macro", "")
-        if macro_attr:
-            info["macro"] = macro_attr
-        nv = sp.find(f"{xdr}nvSpPr")
-        if nv is not None:
-            c_nv = nv.find(f"{xdr}cNvPr")
-            if c_nv is not None:
-                info["name"] = c_nv.get("name", "")
-
-        tx_body = sp.find(f"{xdr}txBody")
-        if tx_body is not None:
-            texts = []
-            for t_elem in tx_body.iter(f"{a}t"):
-                if t_elem.text:
-                    texts.append(t_elem.text)
-            if texts:
-                info["text"] = " ".join(texts)
-
-        anchor = sp.find(f"{xdr}clientData")
-        if anchor is not None:
-            info["fPrintsWithSheet"] = anchor.get("fPrintsWithSheet", "1")
-
-        shapes.append(info)
-    return shapes
+def _slots(indexes) -> dict:
+    """Map used row/column numbers to output positions, shrinking each gap to one."""
+    slots = {}
+    position = -1
+    previous = None
+    for index in sorted(indexes):
+        position += 1 if previous is None or index == previous + 1 else 2
+        slots[index] = position
+        previous = index
+    return slots
 
 
-def _local_name(name: str) -> str:
-    return name.rsplit("}", 1)[-1]
+def _sheet_table(ws, package, epoch) -> str:
+    # ws._cells holds only cells that exist. ws.iter_rows() would create every cell
+    # in between, which takes minutes if someone typed something in a far corner.
+    cells = {pos: cell for pos, cell in ws._cells.items() if cell.value is not None}
+    formulas = {cell.coordinate for cell in cells.values() if cell.data_type == "f"}
+    cached = package.cached_values(ws.title, formulas) if formulas else {}
 
-
-def _rel_id(elem):
-    for attr, value in elem.attrib.items():
-        if attr.startswith("{") and _local_name(attr) == "id":
-            return value
-    return None
-
-
-def _get_sheet_drawings(filepath: str) -> dict:
-    """Map sheet name -> {"drawing": path, "legacyDrawing": path} via relationships.
-
-    Part numbers (drawing1.xml, ...) do not follow sheet order, so the links have
-    to be resolved from the workbook and sheet XML.
-    """
-    result = {}
-    try:
-        with zipfile.ZipFile(filepath, "r") as zf:
-            names = set(zf.namelist())
-            workbook_path = "xl/workbook.xml"
-            sheet_paths = {
-                rel.Id: rel.target
-                for rel in get_dependents(zf, get_rels_path(workbook_path))
-            }
-            for sheet in ET.fromstring(zf.read(workbook_path)).iter():
-                if _local_name(sheet.tag) != "sheet":
-                    continue
-                sheet_path = sheet_paths.get(_rel_id(sheet))
-                if sheet_path not in names or get_rels_path(sheet_path) not in names:
-                    continue
-                targets = {
-                    rel.Id: rel.target
-                    for rel in get_dependents(zf, get_rels_path(sheet_path))
-                }
-                drawings = result.setdefault(sheet.get("name"), {})
-                with zf.open(sheet_path) as f:
-                    for _, elem in ET.iterparse(f):
-                        tag = _local_name(elem.tag)
-                        if tag in ("drawing", "legacyDrawing"):
-                            target = targets.get(_rel_id(elem))
-                            if target in names:
-                                drawings[tag] = target
-                        elem.clear()
-    except Exception:
-        pass
-    return result
-
-
-def _extract_images(filepath: str) -> list:
-    images = []
-    try:
-        with zipfile.ZipFile(filepath, "r") as zf:
-            for name in zf.namelist():
-                if name.startswith("xl/media/"):
-                    images.append(embedded_image_markdown(name, zf.read(name)))
-    except (zipfile.BadZipFile, KeyError):
-        pass
-    return images
-
-
-def _cell_text(cell, value) -> str:
-    """Cached value, followed by the formula if there is one."""
-    text = "" if value is None else str(value)
-    formula = getattr(cell.value, "text", None) or cell.value  # ArrayFormula has .text
-    if isinstance(formula, str) and cell.data_type == "f":
-        # No cached value means the file was never calculated by a spreadsheet app
-        return f"{text} `{formula.replace('_xlfn.', '')}`".strip()
-    return text
-
-
-def _sheet_table(ws, ws_vals) -> str:
-    bounds = _get_used_bounds(ws)
-    if bounds is None:
+    texts = {}
+    for position, cell in cells.items():
+        if cell.data_type == "f":
+            # No cached value means the file was never calculated by a spreadsheet app
+            value = cached.get(cell.coordinate)
+            text = _format_cached(value, cell.number_format, epoch) if value else ""
+            formula = _formula(cell)
+            if formula:
+                text = f"{text} `{formula}`"
+        else:
+            text = _format_value(cell.value)
+        if cell.hyperlink is not None:
+            text = markdown_link(text, cell.hyperlink.target)
+        text = text.strip()
+        if text:
+            texts[position] = text
+    if not texts:
         return "_(empty sheet)_"
-    min_r, max_r, min_c, max_c = bounds
-    return markdown_table([
-        [
-            _cell_text(ws.cell(row=r, column=c), ws_vals.cell(row=r, column=c).value)
-            for c in range(min_c, max_c + 1)
-        ]
-        for r in range(min_r, max_r + 1)
-    ])
+
+    rows = _slots({row for row, _ in texts})
+    columns = _slots({column for _, column in texts})
+    table = [[""] * (max(columns.values()) + 1) for _ in range(max(rows.values()) + 1)]
+    for (row, column), text in texts.items():
+        table[rows[row]][columns[column]] = text
+    return markdown_table(table)
 
 
-def _sheet_comments(ws) -> list:
+def _comments(ws) -> list:
     return [
-        f"- `{cell.coordinate}`: {' '.join(cell.comment.text.split())}"
-        for row in ws.iter_rows()
-        for cell in row
+        f"- `{cell.coordinate}`: {one_line(cell.comment.text)}"
+        for _, cell in sorted(ws._cells.items())
         if cell.comment and cell.comment.text
     ]
+
+
+def _describe_chart(chart) -> str:
+    title = ""
+    if chart.title is not None and chart.title.tx is not None and chart.title.tx.rich is not None:
+        paragraphs = chart.title.tx.rich.p
+        title = one_line(" ".join(run.t for p in paragraphs for run in p.r or ()))
+    ranges = []
+    for series in chart.series:
+        source = getattr(series, "val", None) or getattr(series, "yVal", None)
+        if source is not None and source.numRef is not None:
+            ranges.append(f"`{source.numRef.f}`")
+    line = f"- **{type(chart).__name__}** {title}".rstrip()
+    return f"{line} — data: {', '.join(ranges)}" if ranges else line
+
+
+def _charts(ws) -> list:
+    try:
+        return [_describe_chart(chart) for chart in ws._charts]
+    except Exception:
+        return []
+
+
+def _sheet_markdown(ws, package, epoch) -> str:
+    hidden = "" if ws.sheet_state == "visible" else " (hidden)"
+    parts = [f"## {ws.title}{hidden}"]
+    if not isinstance(ws, Worksheet):
+        parts.append("_(chartsheet or diagramsheet — no tabular data)_")
+        return join_parts(parts)
+
+    parts.append(_sheet_table(ws, package, epoch))
+    controls, objects = package.shapes(ws.title)
+    for heading, lines in (
+        ("Comments", _comments(ws)),
+        ("Charts", _charts(ws)),
+        ("Shapes & Controls", controls),
+        ("Drawing Objects", objects),
+    ):
+        if lines:
+            parts.append(f"### {heading}\n\n" + "\n".join(lines))
+    return join_parts(parts)
 
 
 def convert_xlsx(filepath: str) -> str:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
-        wb_values = openpyxl.load_workbook(filepath, data_only=True)
-        wb_formulas = openpyxl.load_workbook(filepath, data_only=False)
+        workbook = openpyxl.load_workbook(filepath, keep_links=False)
 
-    parts = []
-    sheet_drawings = _get_sheet_drawings(filepath)
+    with Package(filepath) as package:
+        parts = [_sheet_markdown(ws, package, workbook.epoch) for ws in workbook._sheets]
+        images = EmbeddedImages()
+        media = join_parts([images.markdown(path, data) for path, data in package.media()])
+        if media:
+            parts.append(f"## Embedded Images\n\n{media}")
+        if package.has_vba:
+            from .vba import extract_vba
 
-    for sheet_name in wb_formulas.sheetnames:
-        ws = wb_formulas[sheet_name]
-        ws_vals = wb_values[sheet_name]
-        sheet_parts = []
-        sheet_parts.append(f"## {sheet_name}\n")
-
-        if not isinstance(ws, Worksheet):
-            sheet_parts.append("_(chartsheet or diagramsheet — no tabular data)_")
-            parts.append("\n".join(sheet_parts))
-            continue
-
-        sheet_parts.append(_sheet_table(ws, ws_vals))
-
-        comments = _sheet_comments(ws)
-        if comments:
-            sheet_parts.append("\n### Comments\n")
-            sheet_parts.extend(comments)
-
-        try:
-            with zipfile.ZipFile(filepath, "r") as zf:
-                drawings = sheet_drawings.get(sheet_name, {})
-                vml_path = drawings.get("legacyDrawing")
-                if vml_path:
-                    vml_xml = zf.read(vml_path).decode("utf-8", errors="replace")
-                    shapes = [
-                        shape for shape in _extract_shapes_from_vml(vml_xml)
-                        if shape.get("object_type") != "Note"  # listed under Comments
-                    ]
-                    if shapes:
-                        sheet_parts.append("\n### Shapes & Controls\n")
-                        for shape in shapes:
-                            obj_type = shape.get("object_type", "Shape")
-                            name = shape.get("name", "")
-                            macro = shape.get("macro", "")
-                            text = shape.get("text", "")
-                            desc_parts = [f"- **{obj_type}** `{name}`"]
-                            if text:
-                                desc_parts.append(f"text: \"{text}\"")
-                            if macro:
-                                desc_parts.append(f"macro: `{macro}`")
-                            if desc_parts:
-                                sheet_parts.append(" ".join(desc_parts))
-
-                drawing_path = drawings.get("drawing")
-                if drawing_path:
-                    drawing_xml = zf.read(drawing_path).decode("utf-8", errors="replace")
-                    draw_shapes = _extract_shapes_from_drawing(drawing_xml)
-                    if draw_shapes:
-                        sheet_parts.append("\n### Drawing Objects\n")
-                        for ds in draw_shapes:
-                            name = ds.get("name", "")
-                            text = ds.get("text", "")
-                            macro = ds.get("macro", "")
-                            desc = f"- `{name}`"
-                            if text:
-                                desc += f" — text: \"{text}\""
-                            if macro:
-                                desc += f" — macro: `{macro}`"
-                            sheet_parts.append(desc)
-        except (zipfile.BadZipFile, KeyError):
-            pass
-
-        parts.append("\n".join(sheet_parts))
-
-    images = _extract_images(filepath)
-    if images:
-        parts.append("## Embedded Images\n\n" + "\n\n".join(images))
-
-    vba_section = _extract_vba(filepath)
-    if vba_section:
-        parts.append(vba_section.strip())
-
-    return "\n\n---\n\n".join(parts)
+            macros = extract_vba(filepath)
+            if macros:
+                parts.append(f"## VBA Macros\n\n{macros}")
+    return join_parts(parts, "\n\n---\n\n")

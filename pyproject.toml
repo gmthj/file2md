@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "file2md"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Convert PDF, DOCX, PPTX, XLSX, and images to lightweight Markdown"
 requires-python = ">=3.9"
 dependencies = [
@@ -15,6 +15,7 @@ dependencies = [
     "pytesseract>=0.3.10",
     "Pillow>=10.0.0",
     "oletools>=0.60",
+    "lxml>=4.9",
 ]
 
 [project.optional-dependencies]
@@ -22,6 +23,9 @@ dev = ["pytest>=7.0"]
 
 [project.scripts]
 file2md = "file2md.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "file2md.__version__" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
